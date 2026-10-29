@@ -1,6 +1,7 @@
 use crate::ll::fuse_abi::*;
 use io_uring::{IoUring, opcode, types};
 use libc::recv;
+use tokio::sync::broadcast::error;
 use std::io;
 use std::mem;
 use std::os::unix::io::RawFd;
@@ -15,6 +16,7 @@ const MAX_WRITE_SIZE: u32 = 1024 * 1024;
 const FUSE_BUFFER_SIZE: usize = (MAX_WRITE_SIZE as usize) + 4096;
 const READ_TAG: u64 = 0x01;
 const WRITE_TAG: u64 = 0x02;
+const ERROR_TAG: u64 = 0x03;
 
 pub fn run_uring_loop<F>(fuse_fd: RawFd , fs: F) -> io::Result<()> 
 where F: FileSystem + Send + Sync + 'static {
@@ -29,7 +31,9 @@ where F: FileSystem + Send + Sync + 'static {
     let fs_arc = Arc::new(fs);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let mut next_write_id: u64 = 0x0002;
+    let mut next_error_id: u64 = 0x0003;
     let mut pending_writes: HashMap<u64, Vec<u8>> = HashMap::new();
+    let mut pending_error: HashMap<u64, Vec<u8>> = HashMap::new();
 
     let read_op = opcode::Read::new(types::Fd(fuse_fd), buf.as_mut_ptr(), buf.len() as _)
         .offset(-1i64 as u64)
@@ -127,7 +131,7 @@ where F: FileSystem + Send + Sync + 'static {
                                         Err(errno) => {
                                             error!("FUSE_INIT failed with errno={}", errno);
 
-                                            if let Err(e) = reply_error( &mut ring, fuse_fd, reply.unique, errno) {
+                                            if let Err(e) = reply_error( &mut ring, fuse_fd, reply.unique, errno,  &mut next_error_id, &mut pending_error) {
                                                 error!("Failed to send FUSE_INIT error reply: {}", e);
                                             }
                                         }
@@ -155,14 +159,14 @@ where F: FileSystem + Send + Sync + 'static {
                             let name = unsafe { CStr::from_ptr(ptr as *const i8) };
                             match fs.lookup(&req, header.nodeid, name.to_bytes()) {
                                 Ok(entry) => reply_ok(&mut ring, fuse_fd, header.unique, &entry, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_GETATTR => {
                             let fs = Arc::clone(&fs_arc);
                             match fs.getattr(&req, header.nodeid) {
                                 Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_SETATTR => {
@@ -171,7 +175,7 @@ where F: FileSystem + Send + Sync + 'static {
                             let arg = unsafe { *(ptr as *const FuseSetAttrIn) };
                             match fs.setattr(&req, header.nodeid, &arg) {
                                 Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_ACCESS => {
@@ -180,21 +184,21 @@ where F: FileSystem + Send + Sync + 'static {
                             let arg = unsafe { *(ptr as *const FuseAccessIn) };
                             match fs.access(&req, header.nodeid, arg.mask) {
                                 Ok(_) => reply_ok(&mut ring, fuse_fd, header.unique, &(), &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_OPEN => {
                             let fs = Arc::clone(&fs_arc);
                             match fs.open(&req, header.nodeid, 0) {
                                 Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_OPENDIR => {
                             let fs = Arc::clone(&fs_arc);
                             match fs.opendir(&req, header.nodeid, 0) {
                                 Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_MKDIR => {
@@ -205,7 +209,7 @@ where F: FileSystem + Send + Sync + 'static {
                             let name = unsafe { CStr::from_ptr(name_ptr as *const i8) };
                             match fs.mkdir(&req, header.nodeid, name.to_bytes(), arg.mode) {
                                 Ok(entry) => reply_ok(&mut ring, fuse_fd, header.unique, &entry, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_CREATE => {
@@ -219,7 +223,7 @@ where F: FileSystem + Send + Sync + 'static {
                                     let out = FuseCreateOut {entry , open};
                                     reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes)
                                 },
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_WRITE => {
@@ -233,7 +237,7 @@ where F: FileSystem + Send + Sync + 'static {
                                     let out = FuseWriteOut { size: written, padding: 0 };
                                     reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes)
                                 }
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_READ => {
@@ -242,7 +246,7 @@ where F: FileSystem + Send + Sync + 'static {
                             let arg = unsafe { *(ptr as *const FuseReadIn) };
                             match fs.read(&req, header.nodeid, arg.offset, arg.size) {
                                 Ok(data) => reply_data(&mut ring, fuse_fd, header.unique, &data, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_READDIR => {
@@ -251,12 +255,12 @@ where F: FileSystem + Send + Sync + 'static {
                             let arg = unsafe { *(ptr as *const FuseReadIn) };
                             match fs.readdir(&req, header.nodeid, arg.offset) {
                                 Ok(data) => reply_data(&mut ring, fuse_fd, header.unique, &data, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_READDIRPLUS => {
                             let fs = Arc::clone(&fs_arc);
-                            reply_error(&mut ring , fuse_fd , header.unique, libc::ENOSYS)
+                            reply_error(&mut ring , fuse_fd , header.unique, libc::ENOSYS,  &mut next_error_id, &mut pending_error)
                         },
                         FUSE_UNLINK => {
                             let fs = Arc::clone(&fs_arc);
@@ -264,7 +268,7 @@ where F: FileSystem + Send + Sync + 'static {
                             let name = unsafe{ CStr::from_ptr(ptr as *const i8) };
                             match fs.unlink(&req, header.nodeid, name.to_bytes()) {
                                 Ok(()) => reply_ok(&mut ring, fuse_fd, header.unique, &(), &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_RMDIR => {
@@ -273,7 +277,7 @@ where F: FileSystem + Send + Sync + 'static {
                             let name = unsafe{ CStr::from_ptr(ptr as *const i8) };
                             match fs.rmdir(&req, header.nodeid, name.to_bytes()) {
                                 Ok(()) => reply_ok(&mut ring, fuse_fd, header.unique, &(), &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_RENAME => {
@@ -288,7 +292,7 @@ where F: FileSystem + Send + Sync + 'static {
 
                             match fs.rename(&req, header.nodeid, oldname.to_bytes(), arg.newdir, newname.to_bytes()) {
                                 Ok(()) => reply_ok(&mut ring, fuse_fd, header.unique, &(), &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_SYMLINK => {
@@ -299,14 +303,14 @@ where F: FileSystem + Send + Sync + 'static {
                             let target = unsafe { CStr::from_ptr(target_ptr as *const i8) };
                             match fs.symlink(&req, header.nodeid, name.to_bytes(), target.to_bytes()) {
                                 Ok(entry) => reply_ok(&mut ring, fuse_fd, header.unique, &entry, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_READLINK => {
                             let fs = Arc::clone(&fs_arc);
                             match fs.readlink(&req, header.nodeid) {
                                 Ok(target) => reply_data(&mut ring, fuse_fd, header.unique, &target, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_LINK => {
@@ -317,17 +321,17 @@ where F: FileSystem + Send + Sync + 'static {
                             let name = unsafe { CStr::from_ptr(name_ptr as *const i8) };
                             match fs.link(&req, arg.oldnodeid, header.nodeid, name.to_bytes()) {
                                 Ok(entry) => reply_ok(&mut ring, fuse_fd, header.unique, &entry, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
                         FUSE_STATFS => {
                             let fs = Arc::clone(&fs_arc);
                             match fs.statfs(&req, header.nodeid) {
                                 Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e),
+                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
                             }
                         },
-                        _ => reply_error(&mut ring, fuse_fd, header.unique, libc::ENOSYS),
+                        _ => reply_error(&mut ring, fuse_fd, header.unique, libc::ENOSYS,  &mut next_error_id, &mut pending_error),
                     };
                     if let Err(e) = res { eprintln!("IO error: {}", e); }
                 }
@@ -336,10 +340,40 @@ where F: FileSystem + Send + Sync + 'static {
                 ring.submit()?;
             }
             WRITE_TAG => {
+                let write_id = &cqe.user_data();
+                let result  = cqe.result();
                 match pending_writes.get(&cqe.user_data()){
-                    Some(a) => {pending_writes.remove(&cqe.user_data());} 
+                    Some(a) => {
+                        if result < 0 {
+                            error!("write {} failed: {}", write_id, result);
+                        } else if result as usize != buf.len() {
+                            error!(
+                                "write {} was short: wrote {} of {} bytes",
+                                write_id, result, buf.len()
+                            );
+                        }
+                    } 
                     None => {error!("unrecognized completion request");}
                 }
+                pending_writes.remove(&write_id);
+            }
+            ERROR_TAG => {
+                let result = cqe.result();
+                let error_id = &cqe.user_data();
+                match pending_error.get(error_id){
+                    Some(a) => {
+                        if result < 0 {
+                            error!("error reply write {} failed: {}", error_id, result);
+                        } else if result as usize != buf.len() {
+                            error!(
+                                "error reply write {} was short: wrote {} of {} bytes",
+                                error_id, result, buf.len()
+                            );
+                        }
+                    } 
+                    None => {error!("unrecognized completion request");}
+                }
+                pending_error.remove(&cqe.user_data());
             }
             _ => {
                 error!(
@@ -397,18 +431,35 @@ fn reply_data(ring: &mut IoUring, fd: RawFd, unique: u64, data: &[u8], next_writ
     Ok(())
 }
 
-fn reply_error(ring: &mut IoUring, fd: RawFd, unique: u64, err: i32) -> io::Result<()> {
+fn reply_error(ring: &mut IoUring, fd: RawFd, unique: u64, err: i32, next_error_id: &mut u64, pending_error: &mut HashMap<u64, Vec<u8>>) -> io::Result<()> {
     let out = FuseOutHeader { len: mem::size_of::<FuseOutHeader>() as u32, error: -err, unique };
     let slice = unsafe { slice::from_raw_parts(&out as *const _ as *const u8, mem::size_of::<FuseOutHeader>()) };
-    let op = opcode::Write::new(types::Fd(fd), slice.as_ptr(), slice.len() as _)
+    let vec = slice.to_vec();
+
+    let error_id = *next_error_id;
+    *next_error_id = (*next_error_id)
+        .checked_add(0x10)
+        .ok_or_else(|| io::Error::other("error ID counter overflow"))?;
+
+    pending_error.insert(error_id, vec);
+    let buf = pending_error
+        .get(&error_id)
+        .expect("pending error was just inserted");
+
+    let op = opcode::Write::new(types::Fd(fd), buf.as_ptr(), buf.len() as _)
         .offset(-1i64 as u64)
-        .build().user_data(0x03);
-    unsafe { ring.submission().push(&op).expect("sq full"); }
-    loop {
-        ring.submit_and_wait(1)?;
-        if let Some(cqe) = ring.completion().next() {
-            if cqe.user_data() == 0x03 { break; }
-        }
+        .build().user_data(error_id);
+    unsafe { 
+        if ring.submission().push(&op).is_err(){
+            pending_error.remove(&error_id);
+            return Err(io::Error::other("submission queue full"))
+        } 
     }
+    // loop {
+    //     ring.submit_and_wait(1)?;
+    //     if let Some(cqe) = ring.completion().next() {
+    //         if cqe.user_data() == 0x03 { break; }
+    //     }
+    // }
     Ok(())
 }
