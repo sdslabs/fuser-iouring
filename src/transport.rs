@@ -25,7 +25,7 @@ where F: FileSystem + Send + Sync + 'static {
         .enable_all()
         .build()
         .map_err(io::Error::other)?;
-
+    let _runtime_guard = runtime.enter();
     let mut ring = IoUring::new(8)?;
     let mut buf = vec![0u8; FUSE_BUFFER_SIZE];
     let fs_arc = Arc::new(fs);
@@ -87,251 +87,190 @@ where F: FileSystem + Send + Sync + 'static {
                     let res = match header.opcode {
                         FUSE_INIT => {
                             let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseInitIn) };
-                            let req = req.clone();
-
+                            let arg = abi_arg::<FuseInitIn>(&request_bytes)?;
                             let unique = header.unique;
+                            let req = req.clone();
                             let tx = tx.clone();
-                            let _handle = tokio::task::spawn_blocking(move || {
-                                let result = fs.init(&req, &arg);
-                                let reply_result : Result<Vec<u8>, i32> = result.map(|val| {
-                                    unsafe {
-                                        slice::from_raw_parts(
-                                            &val as *const FuseInitOut as *const u8,
-                                            mem::size_of::<FuseInitOut>(),
-                                        ).to_vec()
-                                    }
-                                });
-
-                                let reply = FuseChannelReply {
-                                    unique : unique,
-                                    result : reply_result,
-                                };
-
-                                if tx.blocking_send(reply).is_err() {
+                            tokio::task::spawn_blocking(move || {
+                                let result = fs.init(&req, &arg).map(|v| abi_bytes(&v));
+                                if tx.blocking_send(FuseChannelReply { unique, result }).is_err() {
                                     error!("Reactor dropped the reply channel");
                                 }
                             });
-
-                            let received = runtime.block_on(rx.recv());
-
-                            match received {
-                                Some(reply) => {
-                                    info!("Received reply for unique={}", reply.unique);
-
-                                    match reply.result {
-                                        Ok(data) => {
-                                            info!("FUSE_INIT succeeded; payload size={} bytes", data.len());
-
-                                            if let Err(e) = reply_data(&mut ring, fuse_fd, reply.unique, &data, &mut next_write_id, &mut pending_writes) {
-                                                error!("Failed to send FUSE_INIT reply: {}", e);
-                                            }
-                                        }
-                                        Err(errno) => {
-                                            error!("FUSE_INIT failed with errno={}", errno);
-
-                                            if let Err(e) = reply_error( &mut ring, fuse_fd, reply.unique, errno,  &mut next_error_id, &mut pending_error) {
-                                                error!("Failed to send FUSE_INIT error reply: {}", e);
-                                            }
-                                        }
-                                    }
-                                }
-                                None => {
-                                    error!("Reply channel closed before a result was received");
+                            if let Some(reply) = runtime.block_on(rx.recv()) {
+                                match reply.result {
+                                    Ok(data) => reply_data(&mut ring, fuse_fd, reply.unique, &data, &mut next_write_id, &mut pending_writes)?,
+                                    Err(errno) => reply_error(&mut ring, fuse_fd, reply.unique, errno, &mut next_error_id, &mut pending_error)?,
                                 }
                             }
-
-
-                            // match task_result {
-                            //     Ok(Ok(entry)) => reply_ok(&mut ring, fuse_fd, header.unique, &entry),
-                            //     Ok(Err(e)) => reply_error(&mut ring, fuse_fd, header.unique, e),
-                            //     Err(e) => {
-                            //         error!("Tokio blocking task failed: {}", e);
-                            //         reply_error(&mut ring, fuse_fd, header.unique, libc::EIO)
-                            //     }
-                            // }
                             Ok(())
-                        },
+                        }
                         FUSE_LOOKUP => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let name = unsafe { CStr::from_ptr(ptr as *const i8) };
-                            match fs.lookup(&req, header.nodeid, name.to_bytes()) {
-                                Ok(entry) => reply_ok(&mut ring, fuse_fd, header.unique, &entry, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let name = abi_name(&request_bytes, 0)?.to_vec();
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.lookup(&req, header.nodeid, &name).map(|v| abi_bytes(&v))
+                            });
+                            Ok(())
+                        }
                         FUSE_GETATTR => {
                             let fs = Arc::clone(&fs_arc);
-                            match fs.getattr(&req, header.nodeid) {
-                                Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let req = req.clone();
+                            let nodeid = header.nodeid;
+                            let unique = header.unique;
+                            let tx = tx.clone();
+                            let _handle = tokio::task::spawn_blocking(move || {
+                                let result = fs.getattr(&req, nodeid).map(|v| abi_bytes(&v));
+                                if tx.blocking_send(FuseChannelReply { unique, result }).is_err() { error!("Reactor dropped the reply channel"); }
+                            });
+                            Ok(())
+                        }
                         FUSE_SETATTR => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseSetAttrIn) };
-                            match fs.setattr(&req, header.nodeid, &arg) {
-                                Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let arg = abi_arg::<FuseSetAttrIn>(&request_bytes)?;
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req| {
+                                fs.setattr(&req, header.nodeid, &arg).map(|v| abi_bytes(&v))
+                            });
+                            Ok(())
+                        }
                         FUSE_ACCESS => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseAccessIn) };
-                            match fs.access(&req, header.nodeid, arg.mask) {
-                                Ok(_) => reply_ok(&mut ring, fuse_fd, header.unique, &(), &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let arg = abi_arg::<FuseAccessIn>(&request_bytes)?;
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.access(&req, header.nodeid, arg.mask).map(|_| Vec::new())
+                            });
+                            Ok(())
+                        }
                         FUSE_OPEN => {
-                            let fs = Arc::clone(&fs_arc);
-                            match fs.open(&req, header.nodeid, 0) {
-                                Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.open(&req, header.nodeid, 0).map(|v| abi_bytes(&v))
+                            });
+                            Ok(())
+                        }
                         FUSE_OPENDIR => {
-                            let fs = Arc::clone(&fs_arc);
-                            match fs.opendir(&req, header.nodeid, 0) {
-                                Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.opendir(&req, header.nodeid, 0).map(|v| abi_bytes(&v))
+                            });
+                            Ok(())
+                        }
                         FUSE_MKDIR => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseMkdirIn) };
-                            let name_ptr = unsafe { ptr.add(mem::size_of::<FuseMkdirIn>()) };
-                            let name = unsafe { CStr::from_ptr(name_ptr as *const i8) };
-                            match fs.mkdir(&req, header.nodeid, name.to_bytes(), arg.mode) {
-                                Ok(entry) => reply_ok(&mut ring, fuse_fd, header.unique, &entry, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let arg = abi_arg::<FuseMkdirIn>(&request_bytes)?;
+                            let name = abi_name(&request_bytes, mem::size_of::<FuseMkdirIn>())?.to_vec();
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.mkdir(&req, header.nodeid, &name, arg.mode).map(|v| abi_bytes(&v))
+                            });
+                            Ok(())
+                        }
                         FUSE_CREATE => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseCreateIn) };
-                            let name_ptr = unsafe { ptr.add(mem::size_of::<FuseCreateIn>()) };
-                            let name = unsafe { CStr::from_ptr(name_ptr as *const i8) };
-                            match fs.create(&req, header.nodeid, name.to_bytes(), arg.mode) {
-                                Ok((entry , open)) => {
-                                    let out = FuseCreateOut {entry , open};
-                                    reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes)
-                                },
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let arg = abi_arg::<FuseCreateIn>(&request_bytes)?;
+                            let name = abi_name(&request_bytes, mem::size_of::<FuseCreateIn>())?.to_vec();
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.create(&req, header.nodeid, &name, arg.mode).map(|(entry, open)| abi_bytes(&FuseCreateOut { entry, open }))
+                            });
+                            Ok(())
+                        }
                         FUSE_WRITE => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseWriteIn) };
-                            let data_ptr = unsafe { ptr.add(mem::size_of::<FuseWriteIn>()) };
+                            let arg = abi_arg::<FuseWriteIn>(&request_bytes)?;
+                            let start = mem::size_of::<FuseInHeader>()+mem::size_of::<FuseWriteIn>();
+                            let data_ptr = unsafe { request_bytes.as_ptr().add(start) };
                             let data = unsafe { slice::from_raw_parts(data_ptr , arg.size as usize) };
-                            match fs.write(&req, header.nodeid, arg.offset, data) {
-                                Ok(written) => {
-                                    let out = FuseWriteOut { size: written, padding: 0 };
-                                    reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes)
-                                }
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.write(&req, header.nodeid, arg.offset, &data).map(|size| abi_bytes(&FuseWriteOut { size, padding: 0 }))
+                            });
+                            Ok(())
+                        }
                         FUSE_READ => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseReadIn) };
-                            match fs.read(&req, header.nodeid, arg.offset, arg.size) {
-                                Ok(data) => reply_data(&mut ring, fuse_fd, header.unique, &data, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let arg = abi_arg::<FuseReadIn>(&request_bytes)?;
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.read(&req, header.nodeid, arg.offset, arg.size)
+                            });
+                            Ok(())
+                        }
                         FUSE_READDIR => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseReadIn) };
-                            match fs.readdir(&req, header.nodeid, arg.offset) {
-                                Ok(data) => reply_data(&mut ring, fuse_fd, header.unique, &data, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let arg = abi_arg::<FuseReadIn>(&request_bytes)?;
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req| {
+                                fs.readdir(&req, header.nodeid, arg.offset)
+                            });
+                            Ok(())
+                        }
                         FUSE_READDIRPLUS => {
-                            let fs = Arc::clone(&fs_arc);
-                            reply_error(&mut ring , fuse_fd , header.unique, libc::ENOSYS,  &mut next_error_id, &mut pending_error)
-                        },
+                            let arg = abi_arg::<FuseReadIn>(&request_bytes)?;
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req| {
+                                fs.readdirplus(&req, header.nodeid, arg.offset)
+                            });
+                            Ok(())
+                        }
                         FUSE_UNLINK => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe{ request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let name = unsafe{ CStr::from_ptr(ptr as *const i8) };
-                            match fs.unlink(&req, header.nodeid, name.to_bytes()) {
-                                Ok(()) => reply_ok(&mut ring, fuse_fd, header.unique, &(), &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let name = abi_name(&request_bytes, 0)?.to_vec();
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req| {
+                                fs.unlink(&req, header.nodeid, &name).map(|_| Vec::new())
+                            });
+                            Ok(())
+                        }
                         FUSE_RMDIR => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe{ request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let name = unsafe{ CStr::from_ptr(ptr as *const i8) };
-                            match fs.rmdir(&req, header.nodeid, name.to_bytes()) {
-                                Ok(()) => reply_ok(&mut ring, fuse_fd, header.unique, &(), &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let name = abi_name(&request_bytes, 0)?.to_vec();
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req| {
+                                fs.rmdir(&req, header.nodeid, &name).map(|_| Vec::new())
+                            });
+                            Ok(())
+                        }
                         FUSE_RENAME => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseRenameIn) };
-                            let name_ptr = unsafe { ptr.add(mem::size_of::<FuseRenameIn>()) };
-                            let oldname = unsafe { CStr::from_ptr(name_ptr as *const i8) };
-                            // The new name starts right after the null terminator of the old name
-                            let newname_ptr = unsafe { name_ptr.add(oldname.to_bytes_with_nul().len()) };
-                            let newname = unsafe { CStr::from_ptr(newname_ptr as *const i8) };
-
-                            match fs.rename(&req, header.nodeid, oldname.to_bytes(), arg.newdir, newname.to_bytes()) {
-                                Ok(()) => reply_ok(&mut ring, fuse_fd, header.unique, &(), &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let arg = abi_arg::<FuseRenameIn>(&request_bytes)?;
+                            let first = abi_name(&request_bytes, mem::size_of::<FuseRenameIn>())?;
+                            let old_len = first.len() + 1;
+                            let oldname = first.to_vec();
+                            let newname = abi_name(&request_bytes, mem::size_of::<FuseRenameIn>() + old_len)?.to_vec();
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.rename(&req, header.nodeid, &oldname, arg.newdir, &newname).map(|_| Vec::new())
+                            });
+                            Ok(())
+                        }
                         FUSE_SYMLINK => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>())};
-                            let name = unsafe { CStr::from_ptr(ptr as *const i8) };
-                            let target_ptr = unsafe { ptr.add(name.to_bytes_with_nul().len())};
-                            let target = unsafe { CStr::from_ptr(target_ptr as *const i8) };
-                            match fs.symlink(&req, header.nodeid, name.to_bytes(), target.to_bytes()) {
-                                Ok(entry) => reply_ok(&mut ring, fuse_fd, header.unique, &entry, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let first = abi_name(&request_bytes, 0)?;
+                            let next = first.len() + 1;
+                            let name = first.to_vec();
+                            let target = abi_name(&request_bytes, next)?.to_vec();
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.symlink(&req, header.nodeid, &name, &target).map(|v| abi_bytes(&v))
+                            });
+                            Ok(())
+                        }
                         FUSE_READLINK => {
-                            let fs = Arc::clone(&fs_arc);
-                            match fs.readlink(&req, header.nodeid) {
-                                Ok(target) => reply_data(&mut ring, fuse_fd, header.unique, &target, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.readlink(&req, header.nodeid)
+                            });
+                            Ok(())
+                        }
                         FUSE_LINK => {
-                            let fs = Arc::clone(&fs_arc);
-                            let ptr = unsafe { request_bytes.as_ptr().add(mem::size_of::<FuseInHeader>()) };
-                            let arg = unsafe { *(ptr as *const FuseLinkIn) };
-                            let name_ptr = unsafe { ptr.add(mem::size_of::<FuseLinkIn>()) };
-                            let name = unsafe { CStr::from_ptr(name_ptr as *const i8) };
-                            match fs.link(&req, arg.oldnodeid, header.nodeid, name.to_bytes()) {
-                                Ok(entry) => reply_ok(&mut ring, fuse_fd, header.unique, &entry, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
+                            let arg = abi_arg::<FuseLinkIn>(&request_bytes)?;
+                            let name = abi_name(&request_bytes, mem::size_of::<FuseLinkIn>())?.to_vec();
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.link(&req, arg.oldnodeid, header.nodeid, &name).map(|v| abi_bytes(&v))
+                            });
+                            Ok(())
+                        }
                         FUSE_STATFS => {
-                            let fs = Arc::clone(&fs_arc);
-                            match fs.statfs(&req, header.nodeid) {
-                                Ok(out) => reply_ok(&mut ring, fuse_fd, header.unique, &out, &mut next_write_id, &mut pending_writes),
-                                Err(e) => reply_error(&mut ring, fuse_fd, header.unique, e,  &mut next_error_id, &mut pending_error),
-                            }
-                        },
-                        _ => reply_error(&mut ring, fuse_fd, header.unique, libc::ENOSYS,  &mut next_error_id, &mut pending_error),
+                            spawn_reply(&fs_arc, &tx, req.clone(), header.unique, 
+                            move |fs, req|{
+                                fs.statfs(&req, header.nodeid).map(|v| abi_bytes(&v))
+                            });
+                            Ok(())
+                        }
+                        _ => reply_error(&mut ring, fuse_fd, header.unique, libc::ENOSYS, &mut next_error_id, &mut pending_error),
                     };
                     if let Err(e) = res { eprintln!("IO error: {}", e); }
                 }
@@ -343,13 +282,13 @@ where F: FileSystem + Send + Sync + 'static {
                 let write_id = &cqe.user_data();
                 let result  = cqe.result();
                 match pending_writes.get(&cqe.user_data()){
-                    Some(a) => {
+                    Some(pending_buf) => {
                         if result < 0 {
                             error!("write {} failed: {}", write_id, result);
-                        } else if result as usize != buf.len() {
+                        } else if result as usize != pending_buf.len() {
                             error!(
                                 "write {} was short: wrote {} of {} bytes",
-                                write_id, result, buf.len()
+                                write_id, result, pending_buf.len()
                             );
                         }
                     } 
@@ -361,13 +300,13 @@ where F: FileSystem + Send + Sync + 'static {
                 let result = cqe.result();
                 let error_id = &cqe.user_data();
                 match pending_error.get(error_id){
-                    Some(a) => {
+                    Some(pending_buf) => {
                         if result < 0 {
                             error!("error reply write {} failed: {}", error_id, result);
-                        } else if result as usize != buf.len() {
+                        } else if result as usize != pending_buf.len() {
                             error!(
                                 "error reply write {} was short: wrote {} of {} bytes",
-                                error_id, result, buf.len()
+                                error_id, result, pending_buf.len()
                             );
                         }
                     } 
@@ -386,6 +325,34 @@ where F: FileSystem + Send + Sync + 'static {
         
     }
     Ok(())
+}
+
+fn abi_bytes<T>(value: &T) -> Vec<u8> {
+    unsafe { slice::from_raw_parts(value as *const T as *const u8, mem::size_of::<T>()).to_vec() }
+}
+
+fn abi_arg<T: Copy>(request: &[u8]) -> io::Result<T> {
+    let ptr = mem::size_of::<FuseInHeader>();
+    Ok(unsafe { *(ptr as *const T) })
+}
+
+fn abi_name(request: &[u8], offset_after_header: usize) -> io::Result<&[u8]> {
+    let start = mem::size_of::<FuseInHeader>() + offset_after_header;
+    let head = unsafe { request.as_ptr().add(start) };
+    let name = unsafe { CStr::from_ptr(head.cast()).to_bytes()};
+    Ok(name)
+}
+
+fn spawn_reply<F, Op>(fs: &Arc<F>, tx: &tokio::sync::mpsc::Sender<FuseChannelReply>, req: Request, unique: u64, op: Op)
+where F: FileSystem + Send + Sync + 'static, Op: FnOnce(Arc<F>, Request) -> Result<Vec<u8>, i32> + Send + 'static {
+    let fs = Arc::clone(fs);
+    let tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = op(fs, req);
+        if tx.blocking_send(FuseChannelReply { unique, result }).is_err() {
+            error!("Reactor dropped the reply channel");
+        }
+    });
 }
 
 fn reply_ok<T: Sized>(ring: &mut IoUring, fd: RawFd, unique: u64, val:&T, next_write_id: &mut u64, pending_writes: &mut HashMap<u64, Vec<u8>>) -> io::Result<()> {
