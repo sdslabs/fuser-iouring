@@ -63,7 +63,18 @@ where
     F: FileSystem + Send + 'static,
     P: AsRef<Path>,
 {
-    let session = mount::Session::new(mountpoint.as_ref(), options)?;
+    let mount_path = mountpoint.as_ref().canonicalize()?;
+    let session = mount::Session::new(&mount_path, options)?;
+
+    let unmount_path = mount_path.clone();
+    ctrlc::set_handler(move || {
+        let _ = std::process::Command::new("fusermount")
+            .arg("-u")
+            .arg("-q")
+            .arg("-z")
+            .arg(&unmount_path)
+            .status();
+    }).map_err(|e| io::Error::other(format!("Failed to set signal handler: {e}")))?;
 
     // Start the io_uring loop
     transport::run_uring_loop(session.fd , fs)?;
