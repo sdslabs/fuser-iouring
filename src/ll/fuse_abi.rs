@@ -31,7 +31,8 @@ pub const FUSE_READDIR: u32 = 28;
 pub const FUSE_RELEASEDIR: u32 = 29;
 pub const FUSE_ACCESS: u32 = 34;
 pub const FUSE_CREATE: u32 = 35;
-pub const FUSE_READDIRPLUS: u32 = 52;
+pub const FUSE_READDIRPLUS: u32 = 44;
+pub const FUSE_STATX: u32 = 52;
 
 
 // Capability Flags
